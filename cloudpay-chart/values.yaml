@@ -1,0 +1,23 @@
+
+replicaCount: 2
+
+image:
+  repository: 255291984550.dkr.ecr.ap-south-1.amazonaws.com/cloudpay-app
+  tag: "v1"
+  pullPolicy: Always
+
+imagePullSecrets:
+  - name: ecr-secret
+
+service:
+  type: ClusterIP
+  port: 5000
+  targetPort: 5000
+
+containerPort: 5000
+
+readinessProbe:
+  enabled: true
+  path: /health
+  initialDelaySeconds: 5
+  periodSeconds: 10
