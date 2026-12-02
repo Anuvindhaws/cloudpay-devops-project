@@ -5,21 +5,22 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+
+  # JOB 1: Build Docker image and push to ECR
   build-and-push:
-    name: Build and Push Docker Image
+    name: Build and Push to ECR
     runs-on: ubuntu-latest
 
     steps:
-      # Step 1: Checkout source code
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Step 2: Configure AWS credentials
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -27,13 +28,11 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ secrets.AWS_REGION }}
 
-      # Step 3: Login to Amazon ECR
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      # Step 4: Build and push Docker image
-      - name: Build and Push to ECR
+      - name: Build and Push Docker Image
         uses: docker/build-push-action@v6
         with:
           context: ./application
@@ -42,3 +41,76 @@ jobs:
           tags: |
             ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
             ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:latest
+
+  # JOB 2: Deploy to local Kind cluster
+  deploy:
+    name: Deploy to Kind Kubernetes
+    needs: build-and-push
+    runs-on: [self-hosted, Windows, X64]
+
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Verify Kubernetes connection
+        shell: pwsh
+        run: |
+          kubectl config current-context
+          kubectl get nodes
+
+      - name: Login to Amazon ECR and refresh Kubernetes secret
+        shell: pwsh
+        run: |
+          $password = aws ecr get-login-password --region $env:AWS_REGION
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "ECR login password retrieval failed"
+          }
+
+          $registry = "$($env:AWS_ACCOUNT_ID).dkr.ecr.$($env:AWS_REGION).amazonaws.com"
+
+          kubectl create secret docker-registry ecr-secret `
+            --namespace cloudpay-helm `
+            --docker-server=$registry `
+            --docker-username=AWS `
+            --docker-password=$password `
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to update Kubernetes ECR secret"
+          }
+
+      - name: Deploy latest commit image
+        shell: pwsh
+        run: |
+          kubectl set image deployment/cloudpay-deployment `
+            cloudpay-container=${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }} `
+            -n cloudpay-helm
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Kubernetes image update failed"
+          }
+
+      - name: Verify deployment rollout
+        shell: pwsh
+        run: |
+          kubectl rollout status deployment/cloudpay-deployment -n cloudpay-helm --timeout=180s
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Kubernetes rollout failed"
+          }
+
+          kubectl get deployment cloudpay-deployment -n cloudpay-helm
+          kubectl get pods -n cloudpay-helm
