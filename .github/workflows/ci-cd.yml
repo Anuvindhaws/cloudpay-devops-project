@@ -12,7 +12,7 @@ permissions:
 
 jobs:
 
-  # JOB 1: Build Docker image and push to ECR
+  # JOB 1: Build Docker image and push to Amazon ECR
   build-and-push:
     name: Build and Push to ECR
     runs-on: ubuntu-latest
@@ -42,16 +42,21 @@ jobs:
             ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
             ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:latest
 
-  # JOB 2: Deploy to local Kind cluster
+  # JOB 2: Deploy to local Kind Kubernetes cluster
   deploy:
     name: Deploy to Kind Kubernetes
     needs: build-and-push
     runs-on: [self-hosted, Windows, X64]
 
+    defaults:
+      run:
+        shell: powershell
+
     env:
       AWS_REGION: ${{ secrets.AWS_REGION }}
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
       ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+      IMAGE_TAG: ${{ github.sha }}
 
     steps:
       - name: Checkout repository
@@ -65,18 +70,27 @@ jobs:
           aws-region: ${{ secrets.AWS_REGION }}
 
       - name: Verify Kubernetes connection
-        shell: pwsh
         run: |
+          Write-Host "Checking Kubernetes context..."
           kubectl config current-context
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Kubernetes context check failed"
+          }
+
+          Write-Host "Checking Kubernetes nodes..."
           kubectl get nodes
 
-      - name: Login to Amazon ECR and refresh Kubernetes secret
-        shell: pwsh
+          if ($LASTEXITCODE -ne 0) {
+            throw "Kubernetes node check failed"
+          }
+
+      - name: Login to ECR and refresh Kubernetes secret
         run: |
           $password = aws ecr get-login-password --region $env:AWS_REGION
 
           if ($LASTEXITCODE -ne 0) {
-            throw "ECR login password retrieval failed"
+            throw "Failed to retrieve ECR login password"
           }
 
           $registry = "$($env:AWS_ACCOUNT_ID).dkr.ecr.$($env:AWS_REGION).amazonaws.com"
@@ -92,25 +106,32 @@ jobs:
             throw "Failed to update Kubernetes ECR secret"
           }
 
-      - name: Deploy latest commit image
-        shell: pwsh
+      - name: Deploy latest image to Kubernetes
         run: |
+          $image = "$($env:AWS_ACCOUNT_ID).dkr.ecr.$($env:AWS_REGION).amazonaws.com/$($env:ECR_REPOSITORY):$($env:IMAGE_TAG)"
+
+          Write-Host "Deploying image: $image"
+
           kubectl set image deployment/cloudpay-deployment `
-            cloudpay-container=${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }} `
-            -n cloudpay-helm
+            cloudpay-container=$image `
+            --namespace cloudpay-helm
 
           if ($LASTEXITCODE -ne 0) {
             throw "Kubernetes image update failed"
           }
 
       - name: Verify deployment rollout
-        shell: pwsh
         run: |
-          kubectl rollout status deployment/cloudpay-deployment -n cloudpay-helm --timeout=180s
+          kubectl rollout status deployment/cloudpay-deployment `
+            --namespace cloudpay-helm `
+            --timeout=180s
 
           if ($LASTEXITCODE -ne 0) {
             throw "Kubernetes rollout failed"
           }
 
+          Write-Host "Deployment status:"
           kubectl get deployment cloudpay-deployment -n cloudpay-helm
+
+          Write-Host "Pod status:"
           kubectl get pods -n cloudpay-helm
